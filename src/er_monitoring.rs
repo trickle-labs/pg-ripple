@@ -131,6 +131,28 @@ mod pg_ripple {
     }
 }
 
+/// Returns true if `_pg_ripple.<table>` exists.
+///
+/// A plain `DELETE FROM` against a nonexistent relation raises a real
+/// PostgreSQL `ERROR`, which pgrx's SPI wrapper propagates as a Rust panic
+/// rather than a `Result::Err` — so `.ok()` on the call never runs, it never
+/// gets the chance to. Checking the catalog first (this query never errors,
+/// even for a relation that doesn't exist) is the only way to actually skip
+/// a missing table instead of merely intending to. Matches the existence
+/// check already used in `bench.rs::run_pagerank_profile`.
+fn er_table_exists(table: &str) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(\
+           SELECT 1 FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = '_pg_ripple' AND c.relname = $1\
+         )",
+        &[pgrx::datum::DatumWithOid::from(table)],
+    )
+    .unwrap_or(None)
+    .unwrap_or(false)
+}
+
 /// Prune ER monitoring tables older than `pg_ripple.er_monitoring_retention_days`.
 ///
 /// Called by the merge background worker on each tick (worker 0 only).
@@ -141,26 +163,32 @@ pub fn er_monitoring_prune() {
     let interval = format!("{days} days");
 
     // er_unresolved_entities uses checked_at
-    Spi::run_with_args(
-        "DELETE FROM _pg_ripple.er_unresolved_entities \
-         WHERE checked_at < now() - $1::interval",
-        &[pgrx::datum::DatumWithOid::from(interval.as_str())],
-    )
-    .ok(); // table may not exist; ignore error
+    if er_table_exists("er_unresolved_entities") {
+        Spi::run_with_args(
+            "DELETE FROM _pg_ripple.er_unresolved_entities \
+             WHERE checked_at < now() - $1::interval",
+            &[pgrx::datum::DatumWithOid::from(interval.as_str())],
+        )
+        .ok();
+    }
 
     // er_cluster_sizes uses computed_at
-    Spi::run_with_args(
-        "DELETE FROM _pg_ripple.er_cluster_sizes \
-         WHERE computed_at < now() - $1::interval",
-        &[pgrx::datum::DatumWithOid::from(interval.as_str())],
-    )
-    .ok();
+    if er_table_exists("er_cluster_sizes") {
+        Spi::run_with_args(
+            "DELETE FROM _pg_ripple.er_cluster_sizes \
+             WHERE computed_at < now() - $1::interval",
+            &[pgrx::datum::DatumWithOid::from(interval.as_str())],
+        )
+        .ok();
+    }
 
     // er_resolution_dashboard uses computed_at
-    Spi::run_with_args(
-        "DELETE FROM _pg_ripple.er_resolution_dashboard \
-         WHERE computed_at < now() - $1::interval",
-        &[pgrx::datum::DatumWithOid::from(interval.as_str())],
-    )
-    .ok();
+    if er_table_exists("er_resolution_dashboard") {
+        Spi::run_with_args(
+            "DELETE FROM _pg_ripple.er_resolution_dashboard \
+             WHERE computed_at < now() - $1::interval",
+            &[pgrx::datum::DatumWithOid::from(interval.as_str())],
+        )
+        .ok();
+    }
 }
