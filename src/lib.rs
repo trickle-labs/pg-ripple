@@ -54,6 +54,7 @@ mod stats_admin;
 mod storage;
 pub(crate) mod telemetry;
 mod tenant;
+mod thread_guard;
 mod views;
 mod views_api;
 mod worker;
@@ -379,9 +380,17 @@ fn register_executor_end_hook() {
             unsafe {
                 if let Some(prev) = PREV_EXECUTOR_END {
                     prev(query_desc);
+                } else if crate::thread_guard::is_foreign() {
+                    crate::thread_guard::unchecked::standard_executor_end(query_desc);
                 } else {
                     pg_sys::standard_ExecutorEnd(query_desc);
                 }
+            }
+
+            // Run on a helper thread (pg_duckdb scan workers, pg_ducklake): the work below
+            // calls Postgres through pgrx, which aborts the server off the backend thread.
+            if crate::thread_guard::is_foreign() {
+                return;
             }
 
             // FLUSH-DEFER-01: flush the mutation journal at statement end.
@@ -408,6 +417,7 @@ fn register_executor_end_hook() {
 #[allow(non_snake_case)]
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    thread_guard::init();
     // INIT-LOG-01 (v0.99.1): emit a single LOG line so operators can correlate
     // a running PostgreSQL instance with the exact binary that loaded it.
     // All values are compile-time constants — zero runtime overhead.
@@ -535,6 +545,9 @@ unsafe extern "C-unwind" fn xact_callback_c(
     event: pgrx::pg_sys::XactEvent::Type,
     _arg: *mut std::ffi::c_void,
 ) {
+    if crate::thread_guard::is_foreign() {
+        return;
+    }
     // XactEvent enum values from PostgreSQL 18 src/include/access/xact.h.
     // Using pg_sys::XactEvent::Type (c_uint on Unix, c_int on Windows) and
     // the named constants ensures cross-platform ABI compatibility.
@@ -591,6 +604,9 @@ unsafe extern "C-unwind" fn sub_xact_callback_c(
     _parentSubid: pgrx::pg_sys::SubTransactionId,
     _arg: *mut std::ffi::c_void,
 ) {
+    if crate::thread_guard::is_foreign() {
+        return;
+    }
     // SUBXACT_EVENT_ABORT_SUB = 2: subtransaction is being rolled back.
     // Clear the mutation journal so phantom CWB writes do not fire.
     if event == pgrx::pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB {
